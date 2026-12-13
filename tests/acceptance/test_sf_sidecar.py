@@ -75,7 +75,8 @@ def fake_python(tmp_path, monkeypatch, delay=0.0):
 
 
 def info(tmp_path, wait=15.0):
-    """The started stand-in's key, PATH head and pid, once it has bound its port."""
+    """The started stand-in's key, PATH head and pid, once it has bound its port. If it never does, the failure carries
+    the tail of think-vllm.log (the stand-in's own output: a traceback, or the exec error of its #! line)."""
     end = time.monotonic() + wait
     p = tmp_path / "info.json"
     while time.monotonic() < end:
@@ -83,7 +84,11 @@ def info(tmp_path, wait=15.0):
             return json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             time.sleep(0.02)
-    raise AssertionError("the stand-in vLLM server never bound its port")
+    try:
+        log = (tmp_path / "think-vllm.log").read_text(encoding="utf-8", errors="replace")[-4000:] or "(empty)"
+    except OSError as e:
+        log = f"(not readable: {e})"
+    raise AssertionError(f"the stand-in vLLM server never bound its port; think-vllm.log:\n{log}")
 
 
 class Spoof:
