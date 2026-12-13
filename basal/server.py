@@ -6562,7 +6562,16 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                         f.exception()
                 fut.add_done_callback(_clear_identity)
                 srv._identity_read = fut
-            await asyncio.shield(srv._identity_read)  # (a call that ends early leaves the read to the others)
+            read = srv._identity_read
+            try:
+                await asyncio.shield(read)  # (a call that ends early leaves the read to the others)
+            except Exception:
+                # a read that failed before the await (a worker thread that raised at once: shield returns the done
+                # future, which raises without yielding) is let go here, before the 500: _clear_identity only runs on
+                # the loop's next turn
+                if getattr(srv, "_identity_read", None) is read and read.done():
+                    srv._identity_read = None
+                raise
         chat = getattr(srv, "chat_sidecar", None)  # (--chat sidecar)
         return JSONResponse({"models": [models_entry(srv, mode)], **({"chat": chat.status()} if chat else {})})
 
