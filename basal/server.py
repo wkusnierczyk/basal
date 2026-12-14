@@ -6565,13 +6565,13 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
             read = srv._identity_read
             try:
                 await asyncio.shield(read)  # (a call that ends early leaves the read to the others)
-            except Exception:
-                # a read that failed before the await (a worker thread that raised at once: shield returns the done
-                # future, which raises without yielding) is let go here, before the 500: _clear_identity only runs on
-                # the loop's next turn
+            finally:
+                # a read already done when awaited (Python 3.13+: run_in_executor returns a done future when the
+                # worker finished first, shield returns it and the await does not yield) is let go here, before the
+                # reply: _clear_identity, added to a done future, only runs on the loop's next turn. A call cancelled
+                # while the read goes on leaves it pending, to the others.
                 if getattr(srv, "_identity_read", None) is read and read.done():
                     srv._identity_read = None
-                raise
         chat = getattr(srv, "chat_sidecar", None)  # (--chat sidecar)
         return JSONResponse({"models": [models_entry(srv, mode)], **({"chat": chat.status()} if chat else {})})
 

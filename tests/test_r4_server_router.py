@@ -435,9 +435,10 @@ def test_models_identity_read_clears_failed_future_and_uses_read_pool(monkeypatc
 
 
 def test_models_identity_read_failed_before_the_await_is_cleared_before_the_500(monkeypatch):
-    """A read that has already failed when models() awaits it (here an executor that runs it inline; on macOS a worker
-    thread that raises at once): the 500 goes out without the loop turning, so the failed read must be let go by then,
-    not by its done-callback on the next turn."""
+    """A read that has already failed when models() awaits it (here an executor that runs it inline; in the server a
+    worker thread that raises at once): the 500 goes out without the loop turning, so the failed read must be let go by
+    then, not by its done-callback on the next turn. Only Python 3.13+ returns the done future from run_in_executor
+    (its _chain_future sets the state at once); 3.10-3.12 set it on a later turn, and the test passes either way."""
     import concurrent.futures
 
     class Inline(concurrent.futures.Executor):
