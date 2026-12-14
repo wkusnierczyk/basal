@@ -5451,8 +5451,8 @@ class MPSBackend(GraphBackend):
         EagerBackend.__init__(self, model_dir, dtype, device, adapter=adapter)
         if shared:  # (packed rows padded past the context: fix_dynamic_rope)
             fix_dynamic_rope(self.model)
-        if (torch.device(device).type == "mps" and next(self.model.parameters()).dtype == torch.float16
-                and self.model.config._attn_implementation == "sdpa"):
+        if (torch.device(device).type == "mps" and getattr(self.model.config, "_attn_implementation", None) == "sdpa"
+                and getattr(self.model, "dtype", None) == torch.float16):
             fp32_sdpa(self.model)
         cfg = self.model.config.get_text_config() if hasattr(self.model.config, "get_text_config") else self.model.config
         if shared and self.g4 is None and has_sliding_window(cfg):
