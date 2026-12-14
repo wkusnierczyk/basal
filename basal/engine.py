@@ -1694,6 +1694,27 @@ def _layer_call(layer, h, mask, pe, pos, kv):
                  use_cache=False, basal_layer_kv=kv)
 
 
+def _sdpa_fp32(module, query, key, value, attention_mask, **kwargs):
+    """transformers' SDPA attention over fp32 queries, keys, values and mask, its output back in the queries' dtype."""
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+    mask = attention_mask if attention_mask is None or attention_mask.dtype == torch.bool else attention_mask.float()
+    out, weights = sdpa_attention_forward(module, query.float(), key.float(), value.float(), mask, **kwargs)
+    return out.to(query.dtype), weights
+
+
+def fp32_sdpa(model):
+    """An fp16 model's SDPA attention on MPS in fp32 (the rest of the model stays fp16): a masked key's score can pass
+    fp16's 65,504 (a shared prefix's sibling branches), and a kernel that keeps fp16 scores makes it inf, inf + the
+    -inf of the mask NaN, and the row's probabilities NaN. MPS on an M3 computes the scores in fp32 by itself; on the
+    M1 of GitHub's macOS runner the same forward gave NaN. Same masks as "sdpa" (its mask builder)."""
+    from transformers import AttentionInterface
+    from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
+    AttentionInterface.register("basal_sdpa_fp32", _sdpa_fp32)
+    AttentionMaskInterface.register("basal_sdpa_fp32", sdpa_mask)
+    model.config._attn_implementation = "basal_sdpa_fp32"
+    return model
+
+
 def causal_sdpa(model):
     """Attention through torch SDPA under a name transformers has no mask builder for: a forward without a mask runs
     with SDPA's is_causal (the flash kernel), a prepared 4D mask is used as given. Under torch.compile transformers
@@ -5430,6 +5451,9 @@ class MPSBackend(GraphBackend):
         EagerBackend.__init__(self, model_dir, dtype, device, adapter=adapter)
         if shared:  # (packed rows padded past the context: fix_dynamic_rope)
             fix_dynamic_rope(self.model)
+        if (torch.device(device).type == "mps" and next(self.model.parameters()).dtype == torch.float16
+                and self.model.config._attn_implementation == "sdpa"):
+            fp32_sdpa(self.model)
         cfg = self.model.config.get_text_config() if hasattr(self.model.config, "get_text_config") else self.model.config
         if shared and self.g4 is None and has_sliding_window(cfg):
             raise ValueError(f"{model_dir}: --mode mps shares prefixes through one mask of the transformers forward, which "
