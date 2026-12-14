@@ -27,7 +27,7 @@ posix = pytest.mark.skipif(sys.platform == "win32", reason="a script as the side
 # /v1/* need the key of VLLM_API_KEY when one is set (as vLLM's), GET /v1/models lists --served-model-name. Once bound
 # it writes its key, the first entry of PATH and its pid to $FAKE_INFO.
 FAKE_VLLM = '''#!/usr/bin/env python3
-import faulthandler, json, os, sys, time
+import faulthandler, json, os, socketserver, sys, time
 print("stand-in started:", sys.executable, sys.version.split()[0], flush=True)
 faulthandler.dump_traceback_later(10)  # (still not bound after 10 s: where it waits, into think-vllm.log)
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -59,7 +59,11 @@ class H(BaseHTTPRequestHandler):
         self.reply(200, {"model": body.get("model"), "served_by": "fake vllm"})
     def log_message(self, *a):
         pass
-srv = HTTPServer(("127.0.0.1", port), H)
+class Server(HTTPServer):
+    def server_bind(self):  # (HTTPServer's own also looks up getfqdn("127.0.0.1"), which is not needed here: on the
+        socketserver.TCPServer.server_bind(self)  # macOS runner that reverse lookup took over 15 s)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+srv = Server(("127.0.0.1", port), H)
 faulthandler.cancel_dump_traceback_later()
 with open(os.environ["FAKE_INFO"], "w") as f:
     json.dump({"key": key, "path0": os.environ["PATH"].split(os.pathsep)[0], "pid": os.getpid(), "port": port}, f)
