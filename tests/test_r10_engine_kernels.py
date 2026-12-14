@@ -302,6 +302,41 @@ def test_mps_backend_fp16_run_shared_matches_run_with_huge_sibling_dot(tmp_path,
     assert got[1][1] > 0.9 and ref[1][1] > 0.9, (device, got[1], ref[1])
 
 
+@pytest.mark.parametrize("dtype, device, fp32", [("float16", "mps", True), ("bfloat16", "mps", False),
+                                                 ("float16", "cpu", False)])
+def test_mps_backend_fp16_attention_runs_in_fp32_on_mps_only(tmp_path, monkeypatch, dtype, device, fp32):
+    """An fp16 model on MPS: every attention of its forwards gets fp32 queries, keys, values and mask, whatever the
+    GPU's kernel does with fp16 scores (an M3's computes them in fp32 by itself, the M1 of GitHub's macOS runner gave
+    NaN for a masked score past 65,504), and the hidden states stay fp16. bf16 on MPS and fp16 on the CPU are left as
+    they are."""
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS device unavailable")
+    cfg = LlamaConfig(vocab_size=16, hidden_size=16, intermediate_size=16, num_hidden_layers=2, num_attention_heads=2,
+                      num_key_value_heads=1, head_dim=8, max_position_embeddings=32, tie_word_embeddings=False,
+                      pad_token_id=0, eos_token_id=1)
+    torch.manual_seed(3)
+    LlamaForCausalLM(cfg).eval().to(getattr(torch, dtype)).save_pretrained(tmp_path)
+    _tiny_tok(tmp_path, vocab_size=16)
+    be = MPSBackend(tmp_path, dtype=dtype, shared=True, device=device)
+    assert (be.model.config._attn_implementation == "basal_sdpa_fp32") is fp32
+    seen, sdpa = [], F.scaled_dot_product_attention
+
+    def spy(q, k, v, attn_mask=None, **kw):
+        seen.append((q.dtype, k.dtype, v.dtype, None if attn_mask is None else attn_mask.dtype))
+        return sdpa(q, k, v, attn_mask=attn_mask, **kw)
+    monkeypatch.setattr(F, "scaled_dot_product_attention", spy)
+    prompts, lids = ["t2 t3 t5", "t2 t3 t6", "t2 t4"], [5, 6, 7]
+    ref = be.run(prompts, [lids] * 3)
+    got = be.run_shared([(prompts, [lids] * 3)])[0]
+    assert seen, "no attention went through torch SDPA"
+    want = torch.float32 if fp32 else getattr(torch, dtype)
+    for q, k, v, m in seen:
+        assert q == k == v == want and m in (None, torch.bool, want), (seen, want)
+    assert next(be.model.parameters()).dtype == getattr(torch, dtype)
+    for r, g in zip(ref, got):
+        assert all(math.isfinite(x) for x in g) and max(abs(a - b) for a, b in zip(r, g)) < 2e-2, (ref, got)
+
+
 # ---------------------------------------------------------------------------
 # 3. 8-bit / 4-bit StateCache kv_dequant FP16 overflow clamp
 # ---------------------------------------------------------------------------
@@ -863,10 +898,37 @@ def test_mlx_kernel_rows_bf16_llama_mlx_lm_bit_exact_36_cases(tmp_path):
                 diffs += 1
     assert total == 36
     assert diffs == 0, f"{diffs}/{total} cached cuts differed from uncached forward"
-    # the cuts ran through probed row counts; what they are depends on the GPU (no lower bound here: on the M1 of
-    # GitHub's macOS runner the (1536, 768) product gives the same bits at any row count, 1, where an M3 needs more).
-    # An underestimate would show as a cut above that differs; the probe's own logic: the tests above
+    # (the cuts ran through probed row counts. What a count is depends on the GPU, so none is expected here: 16 for
+    # the (1536, 768) product on an M3, 1 on the M1 of GitHub's macOS runner. Whether a count is an underestimate:
+    # test_mlx_kernel_rows_is_no_underestimate_at_any_row_count)
     assert cached.__dict__.get("_qmm_rows"), "the cut forwards probed no row counts"
+
+
+def test_mlx_kernel_rows_is_no_underestimate_at_any_row_count():
+    """_kernel_rows for the dense bf16 products of the Llama above, checked against every row count: from the count
+    it gives on, no row count's rows differ from those at PROBE_ROWS. The probe itself looks at a dozen counts (its
+    bisection) and the 64 above its result; an underestimate anywhere else would let a cut forward run at a row count
+    whose bits are not the uncached forward's."""
+    mx = pytest.importorskip("mlx.core")
+    nn = pytest.importorskip("mlx.nn")
+    if not mx.metal.is_available():
+        pytest.skip("needs an Apple GPU (Metal)")
+    be = MLXBackend.__new__(MLXBackend)
+    be.mx = mx
+    n = be.PROBE_ROWS
+    for out_dims, in_dims in ((768, 768), (128, 768), (1536, 768), (768, 1536)):
+        lin = nn.Linear(in_dims, out_dims, bias=False)
+        lin.set_dtype(mx.bfloat16)
+        fewest = be._kernel_rows(lambda y, lin=lin: lin(y), mx.zeros((4, in_dims), dtype=mx.bfloat16), lin["weight"],
+                                 {"bias": False})
+        if fewest is None:  # (no such count found: a cut forward then runs at the uncached row count)
+            continue
+        x = mx.random.normal((n, in_dims), key=mx.random.key(1000 + out_dims)).astype(mx.bfloat16)  # (not a probe input)
+        ref = lin(x)
+        mx.eval(ref)
+        differ = [r for r in range(fewest, n + 1) if not bool(mx.array_equal(lin(x[:r]), ref[:r]).item())]
+        assert not differ, (f"_kernel_rows gave {fewest} for ({out_dims}, {in_dims}), but {len(differ)} row counts "
+                            f"from it on differ from {n} rows: {differ[:8]} .. {differ[-1]}")
 
 
 # ---------------------------------------------------------------------------
